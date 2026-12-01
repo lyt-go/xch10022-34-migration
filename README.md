@@ -75,3 +75,61 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 发掘日志存量迁移（daily_journal）
+
+历史上发掘日志与其他模块一样，以整模块 JSON 存在 SQLite 的
+`modules.records` 中，只能整读整写。现已为 `daily_journal` 增加可单条
+写入/回查的规范化行表 `journal_entries`，并通过一个显式、可中断、可回滚的
+迁移状态机完成存量交接；其余 17 个模块的存储方式完全不变。
+
+### 数据表示与保真
+
+- `journal_entries`：一条日志一行，原 `id` 原样保留；`(发掘日期, 所属探方)`
+  上有唯一索引，不同探方的同一天记录各占一行、绝不合并。
+- 每行带 `version`（修改递增）、`content_hash`（逐条内容指纹）、`legacy_id`
+  （迁移出处）与 `pending/abnormal` 原值，迁移逐字保真、不按状态重算。
+- 旧工作台请求形状、旧数据 ID 与日期值在切换前后完全兼容；ID 序列跨两个
+  表示连续分配。
+
+### 迁移状态机
+
+`legacy → migrating → cutover`，失败时进入 `rolled_back`（可重新迁移）：
+
+| 状态 | 读真源 | 写去向 | 报告可否签校定 |
+| --- | --- | --- | --- |
+| `legacy` | `modules.records` | 旧 JSON | 可 |
+| `migrating` | `modules.records` | 旧 JSON（补记不丢） | 仅预览，禁止签 |
+| `cutover` | `journal_entries` | 行表单条写入 | 可 |
+| `rolled_back` | `modules.records` | 旧 JSON | 可 |
+
+迁移按 `id` 分批扫描，每批独立事务并写 checkpoint（`last_id`），进程中断后
+重启可从 checkpoint 幂等续跑。切换前会排空旧库补记并做一致性校验（ID 集合、
+逐条哈希、整模块指纹、同日同探方唯一性）；任一不符即拒绝切换，绝不把
+不完整结果交给报告签为已校定。迁移启动与切换时各归档一份旧表示快照到
+`journal_legacy_archive`，回滚后已校核的旧日记录仍可凭原 ID 追到原版本。
+
+### 接口（前缀 `/api/journal-migration`）
+
+| 方法/路径 | 作用 |
+| --- | --- |
+| `GET /status` | 迁移模式、checkpoint、两侧行数与归档列表 |
+| `POST /begin` `{batch_size, fail_after?}` | 启动迁移；`fail_after` 用于演练中断 |
+| `POST /resume` `{batch_size, fail_after?}` | 从 checkpoint 续跑（幂等） |
+| `POST /cutover` | 排空补记 + 一致性校验 + 切换真源 |
+| `POST /rollback` `{reason}` | 回滚到旧表示，清空新表并保留归档 |
+| `GET /fingerprint` | 当前真源的整模块指纹 |
+| `GET /trace/{entry_id}` | 新表行、旧表示行与各归档快照中的原版本 |
+| `POST /verifications` `{report_id, journal_id}` | 报告引用日志版本（返回 usable） |
+| `POST /verifications/sign` | 签校定；迁移中返回 422 拒绝 |
+| `GET /verifications/{id}/recheck` | 复核已固化版本与当前真源是否一致 |
+
+### 测试
+
+```bash
+cd backend
+.venv/bin/python -I tests/migration_test.py    # 成功切换/中断重启/回滚/守卫
+.venv/bin/python -I tests/regression_test.py   # 列表、overview、导出、回执兼容
+```
+
+测试逐次比对原 ID、逐条内容哈希、整模块指纹、报告查到的版本与旧工作台回执。

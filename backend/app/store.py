@@ -7,12 +7,21 @@ import os
 from pathlib import Path
 import sqlite3
 
+from app.journal_store import (
+    JOURNAL_FIELDS,
+    JOURNAL_MODULE,
+    MODE_CUTOVER,
+    JournalStore,
+    content_hash_of,
+)
 from app.seed import SEED_ROWS
 
 
 class Store:
-    def __init__(self):
-        self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
+    def __init__(self, path: str | Path | None = None):
+        self.path = Path(path) if path is not None else Path(
+            os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3")
+        )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
         with closing(self.connect()) as db, db:
@@ -26,12 +35,20 @@ class Store:
                     for name, rows in SEED_ROWS.items()
                 ],
             )
+        # 发掘日志的双表示仓储（新表与迁移状态机均在同一 SQLite 文件内）。
+        self.journals = JournalStore(self.path)
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=10)
+        db = sqlite3.connect(self.path, timeout=30)
+        db.row_factory = sqlite3.Row
+        return db
 
     @contextmanager
     def edit(self, module):
+        if module == JOURNAL_MODULE and self.journals.mode() == MODE_CUTOVER:
+            with self._edit_journal_cutover():
+                yield
+            return
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
@@ -45,8 +62,28 @@ class Store:
             finally:
                 self.active.reset(token)
 
-    @staticmethod
-    def read(db, module):
+    @contextmanager
+    def _edit_journal_cutover(self):
+        """切换后日志直接按行写入 journal_entries，不再整模块重写 JSON。"""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            records = self.journals._fetch_all(db)
+            original = {row["id"]: content_hash_of(row) for row in records}
+            token = self.active.set((db, JOURNAL_MODULE, records))
+            try:
+                yield
+                for row in records:
+                    if row["id"] not in original:
+                        self.journals.insert_cutover(db, row)
+                    elif content_hash_of(row) != original[row["id"]]:
+                        row["version"] = int(row.get("version", 1)) + 1
+                        self.journals.update_cutover(db, row)
+            finally:
+                self.active.reset(token)
+
+    def read(self, db, module):
+        if module == JOURNAL_MODULE and self.journals.mode() == MODE_CUTOVER:
+            return self.journals._fetch_all(db)
         row = db.execute(
             "SELECT records FROM modules WHERE name=?", (module,)
         ).fetchone()
@@ -56,6 +93,15 @@ class Store:
         return sorted(SEED_ROWS)
 
     def rows(self, module):
+        if module == JOURNAL_MODULE:
+            active = self.active.get()
+            if active:
+                db, current, records = active
+                if current == module:
+                    return records
+                # 其他模块事务内也要看到已提交的日志真源。
+                return self.read(db, module)
+            return self.journals.list_entries()
         active = self.active.get()
         if active:
             db, current, records = active
@@ -72,7 +118,10 @@ class Store:
             for key, encoded in db.execute(
                 "SELECT name, records FROM modules ORDER BY name"
             ):
-                rows = json.loads(encoded)
+                if key == JOURNAL_MODULE and self.journals.mode() == MODE_CUTOVER:
+                    rows = self.journals._fetch_all(db)
+                else:
+                    rows = json.loads(encoded)
                 modules.append(
                     dict(
                         name=key,
